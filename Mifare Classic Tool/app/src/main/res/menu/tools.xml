@@ -24,6 +24,8 @@
         android:title="@string/action_show_tag_info" />
     <item android:id="@+id/menuMainCloneUidTool"
         android:title="@string/action_show_clone_uid" />
+    <item android:id="@+id/menuMainGen4UidModeTool"
+        android:title="@string/action_show_gen4_uid_mode_tool" />
     <item android:id="@+id/menuMainDiffTool"
         android:title="@string/action_show_diff_tool" />
     <item android:id="@+id/menuMainAccessConditionTool"

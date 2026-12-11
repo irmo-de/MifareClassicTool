@@ -718,6 +718,8 @@ public class MainMenu extends AppCompatActivity {
         // Enable/Disable UID clone info tool depending on NFC availability.
         menu.findItem(R.id.menuMainCloneUidTool).setEnabled(
                 !Common.useAsEditorOnly());
+        menu.findItem(R.id.menuMainGen4UidModeTool).setEnabled(
+                !Common.useAsEditorOnly());
     }
 
     /**
@@ -943,6 +945,10 @@ public class MainMenu extends AppCompatActivity {
             return true;
         } else if (id == R.id.menuMainCloneUidTool) {
             intent = new Intent(this, CloneUidTool.class);
+            startActivity(intent);
+            return true;
+        } else if (id == R.id.menuMainGen4UidModeTool) {
+            intent = new Intent(this, Gen4UidModeTool.class);
             startActivity(intent);
             return true;
         } else if (id == R.id.menuMainImportExportTool) {

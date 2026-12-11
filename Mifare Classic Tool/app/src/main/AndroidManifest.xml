@@ -194,6 +194,12 @@
             android:label="@string/title_activity_clone_uid" >
         </activity>
         <activity
+            android:name=".Activities.Gen4UidModeTool"
+            android:configChanges="orientation|screenSize"
+            android:icon="@drawable/clone_uid"
+            android:label="@string/title_activity_gen4_uid_mode_tool" >
+        </activity>
+        <activity
             android:name=".Activities.ImportExportTool"
             android:configChanges="orientation|screenSize"
             android:icon="@drawable/value_block_tool"
