@@ -34,6 +34,7 @@ import java.io.File;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Set;
 
 import de.syss.MifareClassicTool.Common;
@@ -121,9 +122,11 @@ public class FastCloneActivity extends BasicActivity {
             return;
         }
 
-        // Initialize dump data structures.
+        // Initialize dump data structures. The combined key file (keys from
+        // the dump plus the keys currently on the card, harvested from the
+        // matching backup) is built later in createKeyMapForDump(), once the
+        // tag is present and its UID is known.
         initDumpWithPosAndKeysFromDump(dump);
-        saveKeysFromDumpToTempKeyFile();
     }
 
     @Override
@@ -172,15 +175,151 @@ public class FastCloneActivity extends BasicActivity {
     }
 
     /**
-     * Save keys extracted from the dump to a temporary key file for KeyMapCreator.
+     * Build the key file ({@code tmp/keys_from_dump.keys}) that
+     * {@link KeyMapCreator} uses to authenticate the tag before writing.
+     * <p>
+     * In addition to the keys contained in the dump that is about to be
+     * written, this also includes the keys that are <em>currently</em> on the
+     * card. A tag that was previously programmed with another dump (e.g. the
+     * bib card) carries non-default keys; without them its sectors cannot be
+     * authenticated and the write fails. Because every dump stores its own
+     * keys in the sector trailers, the current keys are recovered from the
+     * matching backup instead of having to be cracked.
+     * <p>
+     * Order matters (KeyMapCreator tries keys in order, first match wins):
+     * <ol>
+     *   <li>keys from the backup whose block 0 matches the current tag UID
+     *       (= the keys currently on the card),</li>
+     *   <li>keys from the dump about to be written (likely written back to
+     *       the same tag),</li>
+     *   <li>keys from every other backup dump (fallback).</li>
+     * </ol>
      */
-    private void saveKeysFromDumpToTempKeyFile() {
-        if (mKeysFromDump == null || mKeysFromDump.isEmpty()) {
+    private void buildCombinedKeyFileForCurrentTag() {
+        LinkedHashSet<String> keys = new LinkedHashSet<>();
+
+        // Current tag UID (set by BasicActivity.onNewIntent -> treatAsNewTag).
+        byte[] uidBytes = Common.getUID();
+        String uid = (uidBytes != null) ? Common.bytes2Hex(uidBytes) : null;
+
+        // 1 + 3: keys harvested from backup dumps, UID-matched ones first.
+        LinkedHashSet<String> matched = new LinkedHashSet<>();
+        LinkedHashSet<String> others = new LinkedHashSet<>();
+        harvestKeysFromBackupDumps(uid, matched, others);
+        keys.addAll(matched);
+
+        // 2: keys from the dump that is about to be written.
+        if (mKeysFromDump != null) {
+            for (String k : mKeysFromDump) {
+                if (k != null && k.matches("[0-9A-Fa-f]{12}")) {
+                    keys.add(k.toUpperCase());
+                }
+            }
+        }
+
+        // 3: remaining backup keys.
+        keys.addAll(others);
+
+        File file = Common.getFile(Common.TMP_DIR + "/keys_from_dump.keys");
+        if (keys.isEmpty()) {
+            // Nothing harvested: keep at least a valid (empty-safe) file so
+            // KeyMapCreator does not read a stale pool from a previous run.
+            Common.saveFile(file, new String[]{"FFFFFFFFFFFF"}, false);
             return;
         }
-        String[] keys = mKeysFromDump.toArray(new String[0]);
-        File file = Common.getFile(Common.TMP_DIR + "/keys_from_dump.keys");
-        Common.saveFile(file, keys, false);
+        Common.saveFile(file, keys.toArray(new String[0]), false);
+    }
+
+    /**
+     * Scan all backup dumps in {@link Common#DUMPS_DIR} and collect their
+     * sector-trailer keys. Keys from a dump whose block 0 starts with the
+     * given {@code uid} (i.e. the dump currently on the card) go into
+     * {@code matched}; all others go into {@code others}. The dump that is
+     * about to be written ({@link #mDumpPath}) is skipped, as its keys are
+     * added separately.
+     * @param uid Current tag UID as upper-case hex, or {@code null} if unknown.
+     * @param matched Receives keys from the UID-matched backup.
+     * @param others Receives keys from all other backups.
+     */
+    private void harvestKeysFromBackupDumps(String uid,
+            LinkedHashSet<String> matched, LinkedHashSet<String> others) {
+        File dumpsDir = Common.getFile(Common.DUMPS_DIR);
+        File[] files = dumpsDir.listFiles();
+        if (files == null) {
+            return;
+        }
+        String writtenPath = (mDumpPath != null)
+                ? new File(mDumpPath).getAbsolutePath() : null;
+        String uidUpper = (uid != null) ? uid.toUpperCase() : null;
+        for (File f : files) {
+            if (!f.isFile()) {
+                continue;
+            }
+            if (writtenPath != null
+                    && f.getAbsolutePath().equals(writtenPath)) {
+                continue;
+            }
+            String[] dump = Common.readFileLineByLine(f, false, this);
+            if (dump == null) {
+                continue;
+            }
+            LinkedHashSet<String> dumpKeys = new LinkedHashSet<>();
+            String block0 = extractKeysAndBlock0(dump, dumpKeys);
+            boolean isMatch = uidUpper != null && block0 != null
+                    && block0.startsWith(uidUpper);
+            if (isMatch) {
+                matched.addAll(dumpKeys);
+            } else {
+                others.addAll(dumpKeys);
+            }
+        }
+    }
+
+    /**
+     * Extract all sector-trailer keys (key A and key B) from a dump and return
+     * the content of block 0 (used to match the dump against a tag UID).
+     * Lines that are not valid hex (e.g. masked/unread "--" blocks) are
+     * ignored, so partial dumps are handled safely.
+     * @param dump The dump, as returned by
+     * {@link Common#readFileLineByLine(File, boolean, android.content.Context)}.
+     * @param keysOut Set that receives the extracted keys (upper-case hex).
+     * @return Block 0 as an upper-case hex string, or {@code null} if absent.
+     */
+    private String extractKeysAndBlock0(String[] dump, Set<String> keysOut) {
+        String block0 = null;
+        int sector = -1;
+        int blockInSector = 0;
+        for (int i = 0; i < dump.length; i++) {
+            String line = dump[i];
+            if (line.startsWith("+")) {
+                String[] tmp = line.split(": ");
+                try {
+                    sector = Integer.parseInt(tmp[tmp.length - 1].trim());
+                } catch (NumberFormatException e) {
+                    sector = -1;
+                }
+                blockInSector = 0;
+                continue;
+            }
+            boolean isTrailer =
+                    (i + 1 == dump.length) || dump[i + 1].startsWith("+");
+            if (sector == 0 && blockInSector == 0
+                    && line.matches("[0-9A-Fa-f]{32}")) {
+                block0 = line.toUpperCase();
+            }
+            if (isTrailer && line.length() >= 32) {
+                String keyA = line.substring(0, 12);
+                String keyB = line.substring(20, 32);
+                if (keyA.matches("[0-9A-Fa-f]{12}")) {
+                    keysOut.add(keyA.toUpperCase());
+                }
+                if (keyB.matches("[0-9A-Fa-f]{12}")) {
+                    keysOut.add(keyB.toUpperCase());
+                }
+            }
+            blockInSector++;
+        }
+        return block0;
     }
 
     /**
@@ -188,6 +327,12 @@ public class FastCloneActivity extends BasicActivity {
      */
     private void createKeyMapForDump() {
         mKeyMapCreated = true;
+        // Build the key pool used to authenticate the tag: dump keys + the
+        // keys currently on this card (from the matching backup) + all other
+        // backups as fallback. Without the current card's keys a previously
+        // programmed Gen2/CUID tag cannot be re-authenticated and the write
+        // fails (Gen2/CUID has no key-less backdoor, unlike Gen1a).
+        buildCombinedKeyFileForCurrentTag();
         Intent intent = new Intent(this, KeyMapCreator.class);
         intent.putExtra(KeyMapCreator.EXTRA_KEYS_DIR,
                 Common.getFile(Common.KEYS_DIR).getAbsolutePath());
