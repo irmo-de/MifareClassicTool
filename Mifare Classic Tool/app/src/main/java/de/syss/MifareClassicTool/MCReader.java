@@ -31,6 +31,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -349,6 +350,20 @@ public class MCReader {
         return 0;
     }
 
+    /** Read a block within a sector. Returns null when authentication fails. */
+    public byte[] readBlock(int sector, int block, byte[] key, boolean useAsKeyB)
+            throws IOException {
+        if (!authenticate(sector, key, useAsKeyB)) {
+            return null;
+        }
+        return mMFC.readBlock(mMFC.sectorToBlock(sector) + block);
+    }
+
+    /** Check whether a key authenticates to a sector. */
+    public boolean authenticateSector(int sector, byte[] key, boolean useAsKeyB) {
+        return authenticate(sector, key, useAsKeyB);
+    }
+
     // WARNING: This function is based on the description from here:
     // https://github.com/RfidResearchGroup/proxmark3/blob/master/doc/magic_cards_notes.md#mifare-classic-apdu-aka-gen3
     // When tested, it did work, however, sectors 0-31 bricked on the 4k tag that was used.
@@ -463,6 +478,14 @@ public class MCReader {
      * @see #readAsMuchAsPossible(SparseArray)
      */
     public int buildNextKeyMapPart() {
+        return buildNextKeyMapPart(Common.getPreferences().getBoolean(
+                Preference.AutoReconnect.toString(), false));
+    }
+
+    /**
+     * Map the next sector, optionally waiting for the tag after a connection loss.
+     */
+    public int buildNextKeyMapPart(boolean autoReconnect) {
         // Clear status and key map before new walk through sectors.
         boolean error = false;
         cancelCreateKeyMap = false;
@@ -472,9 +495,6 @@ public class MCReader {
                 mKeyMap = new SparseArray<>();
             }
 
-            // Get auto reconnect setting.
-            boolean autoReconnect = Common.getPreferences().getBoolean(
-                    Preference.AutoReconnect.toString(), false);
             // Get retry authentication option.
             boolean retryAuth = Common.getPreferences().getBoolean(
                     Preference.UseRetryAuthentication.toString(), false);
@@ -910,20 +930,24 @@ public class MCReader {
                 }
             }
         }
-        if (!keys.isEmpty()) {
-            mHasAllZeroKey = keys.contains("000000000000");
-            mKeysWithOrder = new ArrayList<>(keys);
-            if (mHasAllZeroKey) {
-                // NOTE: The all-F key has to be tested always first if there
-                // is a all-0 key in the key file, because of a bug in
-                // some tags and/or devices.
-                // https://github.com/ikarus23/MifareClassicTool/issues/66
-                mKeysWithOrder.remove(DEFAULT_KEY);
-                mKeysWithOrder.add(0, DEFAULT_KEY);
-            }
-            return keys.size();
+        if (keys.isEmpty()) {
+            return 0;
         }
-        return 0;
+        setKeys(keys);
+        return keys.size();
+    }
+
+    /**
+     * Set ordered, validated six-byte hex keys for mapping.
+     */
+    public void setKeys(Collection<String> keys) {
+        mHasAllZeroKey = keys.contains("000000000000");
+        mKeysWithOrder = new ArrayList<>(keys);
+        if (mHasAllZeroKey) {
+            // Some tags and devices require all-F to be tried before all-0.
+            mKeysWithOrder.remove(DEFAULT_KEY);
+            mKeysWithOrder.add(0, DEFAULT_KEY);
+        }
     }
 
     /**
@@ -1269,5 +1293,10 @@ public class MCReader {
             // See connect()
             Log.d(LOG_TAG, "Error on closing tag.");
         }
+    }
+
+    /** Connect from a worker which owns the tag for the entire operation. */
+    public void connectOnWorkerThread() throws IOException {
+        mMFC.connect();
     }
 }

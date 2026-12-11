@@ -31,6 +31,7 @@ import android.content.pm.PackageManager.NameNotFoundException;
 import android.content.res.AssetManager;
 import android.net.Uri;
 import android.nfc.NfcAdapter;
+import android.nfc.Tag;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -91,6 +92,7 @@ public class MainMenu extends AppCompatActivity {
     private Button mKeyEditor;
     private Button mDumpEditor;
     private final Button[] mFastCloneButtons = new Button[FAST_CLONE_TILE_COUNT];
+    private Tag mFastCloneTag;
     private Intent mOldIntent = null;
     private int mConfigTileIndex = -1;
     private String mConfigDumpPath = null;
@@ -759,6 +761,9 @@ public class MainMenu extends AppCompatActivity {
             startActivity(intent);
         } else {
             int typeCheck = Common.treatAsNewTag(intent, this);
+            if (typeCheck == 0) {
+                mFastCloneTag = Common.getTag();
+            }
             if (typeCheck == -1 || typeCheck == -2) {
                 // Device or tag does not support MIFARE Classic.
                 // Run the only thing that is possible: The tag info tool.
@@ -1036,6 +1041,11 @@ public class MainMenu extends AppCompatActivity {
         }
         Intent intent = new Intent(this, FastCloneActivity.class);
         intent.putExtra(FastCloneActivity.EXTRA_DUMP_PATH, dumpPath);
+        // Android 13 and later reject connections with a stale tag handle.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && mFastCloneTag != null) {
+            intent.putExtra(NfcAdapter.EXTRA_TAG, mFastCloneTag);
+            mFastCloneTag = null;
+        }
         if (keyFiles != null && !keyFiles.isEmpty()) {
             intent.putExtra(FastCloneActivity.EXTRA_KEY_FILES, keyFiles);
         }

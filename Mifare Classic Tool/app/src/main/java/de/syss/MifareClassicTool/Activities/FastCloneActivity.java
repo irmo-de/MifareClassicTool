@@ -17,97 +17,107 @@
 
 package de.syss.MifareClassicTool.Activities;
 
-import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
+import android.nfc.NfcAdapter;
+import android.nfc.Tag;
+import android.nfc.TagLostException;
+import android.nfc.tech.MifareClassic;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.util.SparseArray;
 import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
-import java.util.Collections;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Set;
+
+import androidx.appcompat.app.AppCompatActivity;
 
 import de.syss.MifareClassicTool.Common;
 import de.syss.MifareClassicTool.MCReader;
 import de.syss.MifareClassicTool.R;
 
-/**
- * Fast clone activity that writes a preconfigured dump file to a tag
- * with a single tap. Always writes to manufacturer block (block 0).
- * Launched from the fast clone tiles on the main menu.
- */
-public class FastCloneActivity extends BasicActivity {
+/** Write a configured dump to a tag presented while this tile is open. */
+public class FastCloneActivity extends AppCompatActivity {
 
     public static final String EXTRA_DUMP_PATH =
             "de.syss.MifareClassicTool.Activity.FastClone.DUMP_PATH";
     public static final String EXTRA_KEY_FILES =
             "de.syss.MifareClassicTool.Activity.FastClone.KEY_FILES";
 
-    private static final int CKM_FAST_CLONE = 1;
+    private static final String LOG_TAG = FastCloneActivity.class.getSimpleName();
+    private static final int WRITE_ATTEMPTS = 3;
+    private static final int SESSION_RETRIES = 2;
+    private static final int REDISCOVERY_TIMEOUT_MS = 4000;
 
-    private String mDumpPath;
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final SparseArray<SparseArray<byte[]>> mDump = new SparseArray<>();
+    private final Set<String> mDumpKeys = new LinkedHashSet<>();
+    private File mDumpFile;
     private String mKeyFiles;
-    private HashMap<Integer, HashMap<Integer, byte[]>> mDumpWithPos;
-    private HashSet<String> mKeysFromDump;
-    private boolean mKeyMapCreated = false;
+    private NfcAdapter mNfcAdapter;
+    private Tag mInitialTag;
+    private TextView mStatus;
+    private ProgressBar mProgress;
+    private volatile int mScanGeneration;
+    private boolean mBusy;
+    private CloneSession mSession;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Simple layout showing "present tag" message.
-        LinearLayout ll = new LinearLayout(this);
-        ll.setOrientation(LinearLayout.VERTICAL);
-        ll.setGravity(Gravity.CENTER);
-        int pad = Common.dpToPx(30);
-        ll.setPadding(pad, pad, pad, pad);
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setGravity(Gravity.CENTER);
+        int padding = Common.dpToPx(30);
+        layout.setPadding(padding, padding, padding, padding);
 
-        TextView tv = new TextView(this);
-        tv.setText(R.string.text_fast_clone_present_tag);
-        tv.setTextSize(22);
-        tv.setGravity(Gravity.CENTER);
-        ll.addView(tv);
+        mStatus = new TextView(this);
+        mStatus.setText(R.string.text_fast_clone_present_tag);
+        mStatus.setTextSize(22);
+        mStatus.setGravity(Gravity.CENTER);
+        layout.addView(mStatus);
 
-        ProgressBar pb = new ProgressBar(this);
-        pb.setIndeterminate(true);
-        pb.setPadding(0, Common.dpToPx(20), 0, 0);
-        ll.addView(pb);
+        mProgress = new ProgressBar(this);
+        mProgress.setPadding(0, Common.dpToPx(20), 0, 0);
+        mProgress.setVisibility(View.GONE);
+        layout.addView(mProgress);
 
-        setContentView(ll);
+        setContentView(layout);
         setTitle(R.string.title_activity_fast_clone);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        // Get extras.
         Intent intent = getIntent();
-        mDumpPath = intent.getStringExtra(EXTRA_DUMP_PATH);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            mInitialTag = intent.getParcelableExtra(NfcAdapter.EXTRA_TAG, Tag.class);
+        }
+        String dumpPath = intent.getStringExtra(EXTRA_DUMP_PATH);
         mKeyFiles = intent.getStringExtra(EXTRA_KEY_FILES);
-
-        if (mDumpPath == null || mDumpPath.isEmpty()) {
+        if (dumpPath == null || dumpPath.isEmpty()) {
             Toast.makeText(this, R.string.info_fast_clone_not_configured,
                     Toast.LENGTH_LONG).show();
             finish();
             return;
         }
 
-        // Read and validate dump.
-        File dumpFile = new File(mDumpPath);
-        if (!dumpFile.exists()) {
-            Toast.makeText(this, R.string.info_fast_clone_dump_not_found,
-                    Toast.LENGTH_LONG).show();
-            finish();
-            return;
-        }
-
-        String[] dump = Common.readFileLineByLine(dumpFile, false, this);
+        mDumpFile = new File(dumpPath);
+        String[] dump = Common.readFileLineByLine(mDumpFile, false, this);
         if (dump == null) {
             Toast.makeText(this, R.string.info_fast_clone_dump_not_found,
                     Toast.LENGTH_LONG).show();
@@ -115,459 +125,648 @@ public class FastCloneActivity extends BasicActivity {
             return;
         }
 
-        int err = Common.isValidDump(dump, false);
-        if (err != 0) {
-            Common.isValidDumpErrorToast(err, this);
+        int error = Common.isValidDump(dump, false);
+        if (error == 0) {
+            error = parseDump(dump);
+        }
+        if (error != 0) {
+            Common.isValidDumpErrorToast(error, this);
             finish();
             return;
         }
-
-        // Initialize dump data structures. The combined key file (keys from
-        // the dump plus the keys currently on the card, harvested from the
-        // matching backup) is built later in createKeyMapForDump(), once the
-        // tag is present and its UID is known.
-        initDumpWithPosAndKeysFromDump(dump);
+        if (mDump.size() == 0) {
+            Toast.makeText(this, R.string.info_nothing_to_write, Toast.LENGTH_LONG).show();
+            finish();
+            return;
+        }
+        collectDumpKeys(dump, null, mDumpKeys, mDumpKeys);
+        mNfcAdapter = NfcAdapter.getDefaultAdapter(this);
     }
 
     @Override
-    public void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        if (!mKeyMapCreated) {
-            // Tag detected - start key mapping.
-            createKeyMapForDump();
-        }
-    }
-
-    /**
-     * Parse dump into sector/block structure and extract keys from sector trailers.
-     */
-    private void initDumpWithPosAndKeysFromDump(String[] dump) {
-        mDumpWithPos = new HashMap<>();
-        mKeysFromDump = new HashSet<>();
-        int sector = 0;
-        int block = 0;
-        for (int i = 0; i < dump.length; i++) {
-            if (dump[i].startsWith("+")) {
-                String[] tmp = dump[i].split(": ");
-                sector = Integer.parseInt(tmp[tmp.length - 1]);
-                block = 0;
-                mDumpWithPos.put(sector, new HashMap<>());
-            } else {
-                if (i + 1 == dump.length || dump[i + 1].startsWith("+")) {
-                    // Sector trailer - extract keys.
-                    String keyA = dump[i].substring(0, 12);
-                    String keyB = dump[i].substring(20);
-                    if (!keyA.contains("-")) {
-                        mKeysFromDump.add(keyA);
-                    }
-                    if (!keyB.contains("-")) {
-                        mKeysFromDump.add(keyB);
-                    }
-                }
-                if (!dump[i].contains("-")) {
-                    mDumpWithPos.get(sector).put(block++,
-                            Common.hex2Bytes(dump[i]));
-                } else {
-                    block++;
-                }
-            }
-        }
-    }
-
-    /**
-     * Build the key file ({@code tmp/keys_from_dump.keys}) that
-     * {@link KeyMapCreator} uses to authenticate the tag before writing.
-     * <p>
-     * In addition to the keys contained in the dump that is about to be
-     * written, this also includes the keys that are <em>currently</em> on the
-     * card. A tag that was previously programmed with another dump (e.g. the
-     * bib card) carries non-default keys; without them its sectors cannot be
-     * authenticated and the write fails. Because every dump stores its own
-     * keys in the sector trailers, the current keys are recovered from the
-     * matching backup instead of having to be cracked.
-     * <p>
-     * Order matters (KeyMapCreator tries keys in order, first match wins):
-     * <ol>
-     *   <li>keys from the backup whose block 0 matches the current tag UID
-     *       (= the keys currently on the card),</li>
-     *   <li>keys from the dump about to be written (likely written back to
-     *       the same tag),</li>
-     *   <li>keys from every other backup dump (fallback).</li>
-     * </ol>
-     */
-    private void buildCombinedKeyFileForCurrentTag() {
-        LinkedHashSet<String> keys = new LinkedHashSet<>();
-
-        // Current tag UID (set by BasicActivity.onNewIntent -> treatAsNewTag).
-        byte[] uidBytes = Common.getUID();
-        String uid = (uidBytes != null) ? Common.bytes2Hex(uidBytes) : null;
-
-        // 1 + 3: keys harvested from backup dumps, UID-matched ones first.
-        LinkedHashSet<String> matched = new LinkedHashSet<>();
-        LinkedHashSet<String> others = new LinkedHashSet<>();
-        harvestKeysFromBackupDumps(uid, matched, others);
-        keys.addAll(matched);
-
-        // 2: keys from the dump that is about to be written.
-        if (mKeysFromDump != null) {
-            for (String k : mKeysFromDump) {
-                if (k != null && k.matches("[0-9A-Fa-f]{12}")) {
-                    keys.add(k.toUpperCase());
-                }
-            }
-        }
-
-        // 3: remaining backup keys.
-        keys.addAll(others);
-
-        File file = Common.getFile(Common.TMP_DIR + "/keys_from_dump.keys");
-        if (keys.isEmpty()) {
-            // Nothing harvested: keep at least a valid (empty-safe) file so
-            // KeyMapCreator does not read a stale pool from a previous run.
-            Common.saveFile(file, new String[]{"FFFFFFFFFFFF"}, false);
+    protected void onResume() {
+        super.onResume();
+        if (isFinishing()) {
             return;
         }
-        Common.saveFile(file, keys.toArray(new String[0]), false);
-    }
-
-    /**
-     * Scan all backup dumps in {@link Common#DUMPS_DIR} and collect their
-     * sector-trailer keys. Keys from a dump whose block 0 starts with the
-     * given {@code uid} (i.e. the dump currently on the card) go into
-     * {@code matched}; all others go into {@code others}. The dump that is
-     * about to be written ({@link #mDumpPath}) is skipped, as its keys are
-     * added separately.
-     * @param uid Current tag UID as upper-case hex, or {@code null} if unknown.
-     * @param matched Receives keys from the UID-matched backup.
-     * @param others Receives keys from all other backups.
-     */
-    private void harvestKeysFromBackupDumps(String uid,
-            LinkedHashSet<String> matched, LinkedHashSet<String> others) {
-        File dumpsDir = Common.getFile(Common.DUMPS_DIR);
-        File[] files = dumpsDir.listFiles();
-        if (files == null) {
+        if (mNfcAdapter == null || !mNfcAdapter.isEnabled()) {
+            mStatus.setText(R.string.info_fast_clone_enable_nfc);
             return;
         }
-        String writtenPath = (mDumpPath != null)
-                ? new File(mDumpPath).getAbsolutePath() : null;
-        String uidUpper = (uid != null) ? uid.toUpperCase() : null;
-        for (File f : files) {
-            if (!f.isFile()) {
-                continue;
-            }
-            if (writtenPath != null
-                    && f.getAbsolutePath().equals(writtenPath)) {
-                continue;
-            }
-            String[] dump = Common.readFileLineByLine(f, false, this);
-            if (dump == null) {
-                continue;
-            }
-            LinkedHashSet<String> dumpKeys = new LinkedHashSet<>();
-            String block0 = extractKeysAndBlock0(dump, dumpKeys);
-            boolean isMatch = uidUpper != null && block0 != null
-                    && block0.startsWith(uidUpper);
-            if (isMatch) {
-                matched.addAll(dumpKeys);
-            } else {
-                others.addAll(dumpKeys);
-            }
+        if (!mBusy && mSession == null) {
+            mStatus.setText(R.string.text_fast_clone_present_tag);
         }
-    }
-
-    /**
-     * Extract all sector-trailer keys (key A and key B) from a dump and return
-     * the content of block 0 (used to match the dump against a tag UID).
-     * Lines that are not valid hex (e.g. masked/unread "--" blocks) are
-     * ignored, so partial dumps are handled safely.
-     * @param dump The dump, as returned by
-     * {@link Common#readFileLineByLine(File, boolean, android.content.Context)}.
-     * @param keysOut Set that receives the extracted keys (upper-case hex).
-     * @return Block 0 as an upper-case hex string, or {@code null} if absent.
-     */
-    private String extractKeysAndBlock0(String[] dump, Set<String> keysOut) {
-        String block0 = null;
-        int sector = -1;
-        int blockInSector = 0;
-        for (int i = 0; i < dump.length; i++) {
-            String line = dump[i];
-            if (line.startsWith("+")) {
-                String[] tmp = line.split(": ");
-                try {
-                    sector = Integer.parseInt(tmp[tmp.length - 1].trim());
-                } catch (NumberFormatException e) {
-                    sector = -1;
+        int generation = ++mScanGeneration;
+        enableDiscovery(generation);
+        if (mInitialTag != null) {
+            Tag initialTag = mInitialTag;
+            mInitialTag = null;
+            // Give fresh detections priority over a tag passed by the main menu.
+            mHandler.postDelayed(() -> {
+                if (mSession == null) {
+                    onTagDiscovered(initialTag, generation, false);
                 }
-                blockInSector = 0;
-                continue;
-            }
-            boolean isTrailer =
-                    (i + 1 == dump.length) || dump[i + 1].startsWith("+");
-            if (sector == 0 && blockInSector == 0
-                    && line.matches("[0-9A-Fa-f]{32}")) {
-                block0 = line.toUpperCase();
-            }
-            if (isTrailer && line.length() >= 32) {
-                String keyA = line.substring(0, 12);
-                String keyB = line.substring(20, 32);
-                if (keyA.matches("[0-9A-Fa-f]{12}")) {
-                    keysOut.add(keyA.toUpperCase());
-                }
-                if (keyB.matches("[0-9A-Fa-f]{12}")) {
-                    keysOut.add(keyB.toUpperCase());
-                }
-            }
-            blockInSector++;
+            }, 250);
         }
-        return block0;
-    }
-
-    /**
-     * Launch KeyMapCreator to create a key map for the dump sectors.
-     */
-    private void createKeyMapForDump() {
-        mKeyMapCreated = true;
-        // Build the key pool used to authenticate the tag: dump keys + the
-        // keys currently on this card (from the matching backup) + all other
-        // backups as fallback. Without the current card's keys a previously
-        // programmed Gen2/CUID tag cannot be re-authenticated and the write
-        // fails (Gen2/CUID has no key-less backdoor, unlike Gen1a).
-        buildCombinedKeyFileForCurrentTag();
-        Intent intent = new Intent(this, KeyMapCreator.class);
-        intent.putExtra(KeyMapCreator.EXTRA_KEYS_DIR,
-                Common.getFile(Common.KEYS_DIR).getAbsolutePath());
-        intent.putExtra(KeyMapCreator.EXTRA_SECTOR_CHOOSER, false);
-        intent.putExtra(KeyMapCreator.EXTRA_SECTOR_CHOOSER_FROM,
-                (int) Collections.min(mDumpWithPos.keySet()));
-        intent.putExtra(KeyMapCreator.EXTRA_SECTOR_CHOOSER_TO,
-                (int) Collections.max(mDumpWithPos.keySet()));
-        intent.putExtra(KeyMapCreator.EXTRA_BUTTON_TEXT,
-                getString(R.string.action_create_key_map_and_write_dump));
-        intent.putExtra(KeyMapCreator.EXTRA_USE_KEYS_FROM_DUMP, true);
-        startActivityForResult(intent, CKM_FAST_CLONE);
     }
 
     @Override
-    public void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == CKM_FAST_CLONE) {
-            if (resultCode == Activity.RESULT_OK) {
-                checkDumpAgainstTag();
-            } else {
-                mKeyMapCreated = false;
-                if (resultCode == 4) {
-                    Toast.makeText(this, R.string.info_strange_error,
-                            Toast.LENGTH_LONG).show();
-                }
-            }
+    protected void onPause() {
+        ++mScanGeneration;
+        if (mNfcAdapter != null) {
+            mNfcAdapter.disableReaderMode(this);
         }
+        super.onPause();
     }
 
-    /**
-     * Check the dump against the tag and write it.
-     * Always enables manufacturer block writing.
-     */
-    private void checkDumpAgainstTag() {
-        MCReader reader = Common.checkForTagAndCreateReader(this);
-        if (reader == null) {
-            Toast.makeText(this, R.string.info_tag_lost_check_dump,
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-
-        // Size check.
-        if (reader.getSectorCount() - 1 < Collections.max(mDumpWithPos.keySet())) {
-            Toast.makeText(this, R.string.info_tag_too_small,
-                    Toast.LENGTH_LONG).show();
-            reader.close();
-            return;
-        }
-
-        // Check writability.
-        final SparseArray<byte[][]> keyMap = Common.getKeyMap();
-        HashMap<Integer, int[]> dataPos = new HashMap<>(mDumpWithPos.size());
-        for (int sector : mDumpWithPos.keySet()) {
-            int idx = 0;
-            int[] blocks = new int[mDumpWithPos.get(sector).size()];
-            for (int block : mDumpWithPos.get(sector).keySet()) {
-                blocks[idx++] = block;
-            }
-            dataPos.put(sector, blocks);
-        }
-        HashMap<Integer, HashMap<Integer, Integer>> writeOnPos =
-                reader.isWritableOnPositions(dataPos, keyMap);
-        reader.close();
-
-        if (writeOnPos == null) {
-            Toast.makeText(this, R.string.info_tag_lost_check_dump,
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-
-        // Build safe write positions (skip unwritable blocks).
-        final HashMap<Integer, HashMap<Integer, Integer>> writeOnPosSafe = new HashMap<>();
-        HashSet<Integer> sectors = new HashSet<>();
-        for (int sector : mDumpWithPos.keySet()) {
-            if (keyMap.indexOfKey(sector) >= 0) {
-                sectors.add(sector);
-            }
-        }
-
-        for (int sector : sectors) {
-            if (writeOnPos.get(sector) == null) {
-                continue;
-            }
-            byte[][] keys = keyMap.get(sector);
-            Set<Integer> blocks = mDumpWithPos.get(sector).keySet();
-            for (int block : blocks) {
-                boolean isSafeForWriting = true;
-
-                // Manufacturer block: always write (fast clone mode).
-                // No special skip for block 0.
-
-                int writeInfo = writeOnPos.get(sector).get(block);
-                switch (writeInfo) {
-                    case 0:
-                        isSafeForWriting = false;
-                        break;
-                    case 1:
-                        if (keys[0] == null) isSafeForWriting = false;
-                        break;
-                    case 2:
-                        if (keys[1] == null) isSafeForWriting = false;
-                        break;
-                    case 3:
-                        writeInfo = (keys[0] != null) ? 1 : 2;
-                        break;
-                    case 4:
-                        if (keys[0] == null) isSafeForWriting = false;
-                        break;
-                    case 5:
-                        if (keys[1] == null) isSafeForWriting = false;
-                        break;
-                    case 6:
-                        if (keys[1] == null) isSafeForWriting = false;
-                        break;
-                    case -1:
-                        isSafeForWriting = false;
-                        break;
-                }
-                if (isSafeForWriting) {
-                    if (writeOnPosSafe.get(sector) == null) {
-                        HashMap<Integer, Integer> blockInfo = new HashMap<>();
-                        blockInfo.put(block, writeInfo);
-                        writeOnPosSafe.put(sector, blockInfo);
-                    } else {
-                        writeOnPosSafe.get(sector).put(block, writeInfo);
-                    }
-                }
-            }
-        }
-
-        writeDump(writeOnPosSafe, keyMap);
+    private boolean isCurrentScan(int generation) {
+        return generation == mScanGeneration;
     }
 
-    /**
-     * Write the dump to the tag.
-     */
-    private void writeDump(
-            final HashMap<Integer, HashMap<Integer, Integer>> writeOnPos,
-            final SparseArray<byte[][]> keyMap) {
-        if (writeOnPos.isEmpty()) {
-            Toast.makeText(this, R.string.info_nothing_to_write,
-                    Toast.LENGTH_LONG).show();
+    private void onTagDiscovered(Tag tag, int generation) {
+        onTagDiscovered(tag, generation, true);
+    }
+
+    private void enableDiscovery(int generation) {
+        mNfcAdapter.enableReaderMode(this,
+                tag -> runOnUiThread(() -> onTagDiscovered(tag, generation)),
+                NfcAdapter.FLAG_READER_NFC_A | NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null);
+    }
+
+    private void onTagDiscovered(Tag tag, int generation, boolean fresh) {
+        if (!isCurrentScan(generation) || mBusy || isFinishing()) {
             return;
         }
-
-        final MCReader reader = Common.checkForTagAndCreateReader(this);
+        MCReader reader = MCReader.get(tag);
         if (reader == null) {
+            mStatus.setText(R.string.info_fast_clone_unsupported_tag);
             return;
         }
 
-        // Display progress.
-        LinearLayout ll = new LinearLayout(this);
-        int pad = Common.dpToPx(20);
-        ll.setPadding(pad, pad, pad, pad);
-        ll.setGravity(Gravity.CENTER);
-        ProgressBar progressBar = new ProgressBar(this);
-        progressBar.setIndeterminate(true);
-        progressBar.setPadding(0, 0, Common.dpToPx(20), 0);
-        TextView tv = new TextView(this);
-        tv.setText(getString(R.string.dialog_wait_write_tag));
-        tv.setTextSize(18);
-        ll.addView(progressBar);
-        ll.addView(tv);
-        final AlertDialog warning = new AlertDialog.Builder(this)
-                .setTitle(R.string.dialog_wait_write_tag_title)
-                .setView(ll)
-                .create();
-        warning.show();
+        if (mSession != null && !mSession.matches(tag, reader.getSize())) {
+            mStatus.setText(R.string.info_fast_clone_same_tag);
+            return;
+        }
+        if (mSession == null) {
+            mSession = new CloneSession(tag.getId(), reader.getSize());
+        }
 
-        final Activity a = this;
-        final Handler handler = new Handler(Looper.getMainLooper());
+        CloneSession session = mSession;
+        mBusy = true;
+        mStatus.setText(session.verificationKeys == null
+                ? R.string.text_fast_clone_check_tag : R.string.text_fast_clone_verify_tag);
+        mProgress.setVisibility(View.VISIBLE);
         new Thread(() -> {
-            // Sort sectors for deterministic write order.
-            Integer[] sectors = writeOnPos.keySet().toArray(new Integer[0]);
-            java.util.Arrays.sort(sectors);
-
-            // Write all blocks twice to work around timing/reliability issues
-            // where some sectors (e.g. sector 7) don't get written on the first pass.
-            for (int pass = 0; pass < 2; pass++) {
-                for (int sector : sectors) {
-                    byte[][] keys = keyMap.get(sector);
-                    // Sort blocks for deterministic write order.
-                    Integer[] blocks = writeOnPos.get(sector).keySet().toArray(new Integer[0]);
-                    java.util.Arrays.sort(blocks);
-                    for (int block : blocks) {
-                        byte[] writeKey = null;
-                        boolean useAsKeyB = true;
-                        int wi = writeOnPos.get(sector).get(block);
-                        if (wi == 1 || wi == 4) {
-                            writeKey = keys[0];
-                            useAsKeyB = false;
-                        } else if (wi == 2 || wi == 5 || wi == 6) {
-                            writeKey = keys[1];
-                        }
-
-                        // Retry up to 3 times with delays per attempt.
-                        int result = 0;
-                        for (int i = 0; i < 3; i++) {
-                            result = reader.writeBlock(sector, block,
-                                    mDumpWithPos.get(sector).get(block),
-                                    writeKey, useAsKeyB);
-                            if (result == 0) {
-                                break;
-                            }
-                            try {
-                                Thread.sleep(100);
-                            } catch (InterruptedException e) {
-                                // Ignore.
-                            }
-                        }
-
-                        if (result != 0 && pass == 1) {
-                            // Only report error on the second pass.
-                            handler.post(() -> Toast.makeText(a,
-                                    R.string.info_write_error,
-                                    Toast.LENGTH_LONG).show());
-                            reader.close();
-                            warning.cancel();
-                            return;
-                        }
+            String error = null;
+            String retryError = null;
+            boolean connected = false;
+            try {
+                reader.connectOnWorkerThread();
+                connected = true;
+                if (session.verificationKeys == null) {
+                    error = cloneTag(reader, tag, generation, session);
+                } else {
+                    if (!Arrays.equals(tag.getId(), session.expectedUid)) {
+                        throw new CloneVerificationException(
+                                getString(R.string.info_fast_clone_uid_unverified));
                     }
-                    // Delay between sectors for reliability.
-                    try {
-                        Thread.sleep(50);
-                    } catch (InterruptedException e) {
-                        // Ignore.
+                    SparseArray<byte[][]> keys = session.verificationKeys;
+                    session.verificationKeys = null;
+                    verifyDump(reader, keys, session, generation);
+                }
+            } catch (IOException | RuntimeException e) {
+                if (!connected && !fresh) {
+                    error = getString(R.string.text_fast_clone_present_tag);
+                } else {
+                    Log.w(LOG_TAG, "Fast Clone NFC session failed", e);
+                    retryError = e instanceof CloneVerificationException ? e.getMessage()
+                            : getString(R.string.info_fast_clone_tag_lost);
+                }
+            } finally {
+                reader.close();
+            }
+            String result = error;
+            String retry = retryError;
+            runOnUiThread(() -> finishAttempt(tag, generation, session, result, retry));
+        }, "FastClone").start();
+    }
+
+    private void finishAttempt(Tag tag, int generation, CloneSession session,
+            String error, String retryError) {
+        mBusy = false;
+        mProgress.setVisibility(View.GONE);
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (!isCurrentScan(generation)) {
+            mSession = null;
+            mStatus.setText(R.string.text_fast_clone_present_tag);
+            return;
+        }
+        if (retryError != null && session.retries < SESSION_RETRIES) {
+            session.retries++;
+            rediscoverTag(tag, session, retryError, R.string.text_fast_clone_retrying);
+        } else if (error != null || retryError != null) {
+            mSession = null;
+            mStatus.setText(error != null ? error : retryError);
+        } else if (session.verificationKeys != null) {
+            rediscoverTag(tag, session,
+                    getString(R.string.info_fast_clone_uid_unverified),
+                    R.string.text_fast_clone_verify_tag);
+        } else {
+            mSession = null;
+            Toast.makeText(this, R.string.info_write_successful, Toast.LENGTH_LONG).show();
+            finish();
+        }
+    }
+
+    private void rediscoverTag(Tag tag, CloneSession session, String timeoutMessage, int status) {
+        mStatus.setText(status);
+        mProgress.setVisibility(View.VISIBLE);
+        int nextScan = ++mScanGeneration;
+        enableDiscovery(nextScan);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            // End the old activation and immediately allow the same UID to be polled.
+            try {
+                mNfcAdapter.ignore(tag, 0, null, null);
+            } catch (SecurityException e) {
+                // Android already invalidated the activation. Keep listening for a fresh tag.
+                Log.d(LOG_TAG, "Tag activation expired before rediscovery.");
+            }
+        }
+        mHandler.postDelayed(() -> {
+            if (isCurrentScan(nextScan) && mSession == session && !mBusy) {
+                mProgress.setVisibility(View.GONE);
+                mStatus.setText(timeoutMessage);
+            }
+        }, REDISCOVERY_TIMEOUT_MS);
+    }
+
+    private int parseDump(String[] dump) {
+        for (int i = 0; i < dump.length;) {
+            int sector = Integer.parseInt(dump[i++].substring("+Sector: ".length()));
+            int blocks = trailerIndex(sector) + 1;
+            if (dump.length - i < blocks) {
+                return 1;
+            }
+            SparseArray<byte[]> data = new SparseArray<>();
+            for (int block = 0; block < blocks; block++) {
+                String line = dump[i++];
+                if (line.indexOf('-') < 0) {
+                    data.put(block, Common.hex2Bytes(line));
+                }
+            }
+            if (data.size() > 0) {
+                mDump.put(sector, data);
+            }
+        }
+        return 0;
+    }
+
+    private static int trailerIndex(int sector) {
+        return sector < 32 ? 3 : 15;
+    }
+
+    private Set<String> loadKeys(byte[] tagUid) {
+        LinkedHashSet<String> keys = new LinkedHashSet<>();
+        LinkedHashSet<String> otherBackupKeys = new LinkedHashSet<>();
+        String uid = Common.bytes2Hex(tagUid);
+        File[] backups = Common.getFile(Common.DUMPS_DIR).listFiles();
+        if (backups != null) {
+            for (File backup : backups) {
+                if (backup.isFile() && !backup.getAbsoluteFile().equals(mDumpFile.getAbsoluteFile())) {
+                    collectDumpKeys(Common.readFileLineByLine(backup, false, this),
+                            uid, keys, otherBackupKeys);
+                }
+            }
+        }
+        keys.addAll(mDumpKeys);
+        keys.add(MCReader.DEFAULT_KEY);
+        if (mKeyFiles != null && !mKeyFiles.isEmpty()) {
+            for (String path : mKeyFiles.split("\\|")) {
+                String[] lines = Common.readFileLineByLine(new File(path), false, this);
+                if (lines != null) {
+                    for (String line : lines) {
+                        addKey(keys, line.split("#", 2)[0].trim());
                     }
                 }
             }
-            reader.close();
-            warning.cancel();
-            handler.post(() -> Toast.makeText(a, R.string.info_write_successful,
-                    Toast.LENGTH_LONG).show());
-            a.finish();
-        }).start();
+        }
+        keys.addAll(otherBackupKeys);
+        return keys;
+    }
+
+    private static void collectDumpKeys(String[] dump, String uid,
+            Set<String> matchingKeys, Set<String> otherKeys) {
+        if (dump == null) {
+            return;
+        }
+        Set<String> keys = new LinkedHashSet<>();
+        boolean matches = false;
+        int block = 0;
+        int sector = -1;
+        for (String line : dump) {
+            if (line.matches("\\+Sector: [0-9]{1,2}")) {
+                sector = Integer.parseInt(line.substring("+Sector: ".length()));
+                block = 0;
+                continue;
+            }
+            if (uid != null && sector == 0 && block == 0 && line.matches("[0-9A-Fa-f]{32}")) {
+                matches = line.toUpperCase(Locale.ROOT).startsWith(uid);
+            }
+            if (sector >= 0 && sector < 40 && block == trailerIndex(sector)
+                    && line.length() == 32) {
+                addKey(keys, line.substring(0, 12));
+                addKey(keys, line.substring(20));
+            }
+            block++;
+        }
+        (matches ? matchingKeys : otherKeys).addAll(keys);
+    }
+
+    private static void addKey(Set<String> keys, String key) {
+        if (key.matches("[0-9A-Fa-f]{12}")) {
+            keys.add(key.toUpperCase(Locale.ROOT));
+        }
+    }
+
+    /** Returns an error to display, or null when the operation completes. */
+    private String cloneTag(MCReader reader, Tag tag, int generation, CloneSession session)
+            throws IOException {
+        int lastSector = mDump.keyAt(mDump.size() - 1);
+        if (lastSector >= reader.getSectorCount()) {
+            return retryMessage(R.string.info_tag_too_small);
+        }
+        SparseArray<byte[]> sectorZero = mDump.get(0);
+        byte[] manufacturerData = null;
+        if (sectorZero != null && sectorZero.get(0) != null) {
+            manufacturerData = prepareManufacturerBlock(
+                    sectorZero.get(0), tag.getId().length, reader.getSize());
+            if (manufacturerData == null) {
+                return retryMessage(R.string.info_fast_clone_incompatible_block_zero,
+                        tag.getId().length);
+            }
+        }
+        if (session.candidateKeys == null) {
+            session.candidateKeys = loadKeys(tag.getId());
+        }
+        reader.setKeys(session.candidateKeys);
+        if (!isCurrentScan(generation)) {
+            return null;
+        }
+
+        SparseArray<byte[][]> keyMap = new SparseArray<>();
+        HashMap<Integer, int[]> positions = new HashMap<>();
+        for (int i = 0; i < mDump.size(); i++) {
+            if (!isCurrentScan(generation)) {
+                return null;
+            }
+            int sector = mDump.keyAt(i);
+            reader.setMappingRange(sector, sector);
+            if (reader.buildNextKeyMapPart(false) < 0) {
+                throw new IOException("Unable to map tag keys");
+            }
+            byte[][] keys = reader.getKeyMap().get(sector);
+            if (keys == null) {
+                return retryMessage(R.string.info_fast_clone_no_sector_key, sector);
+            }
+            keyMap.put(sector, keys);
+
+            SparseArray<byte[]> blocks = mDump.valueAt(i);
+            int[] blockNumbers = new int[blocks.size()];
+            for (int j = 0; j < blocks.size(); j++) {
+                blockNumbers[j] = blocks.keyAt(j);
+            }
+            positions.put(sector, blockNumbers);
+        }
+
+        HashMap<Integer, HashMap<Integer, Integer>> permissions =
+                reader.isWritableOnPositions(positions, keyMap);
+        if (permissions == null) {
+            throw new IOException("Unable to read tag access conditions");
+        }
+
+        ArrayList<BlockWrite> writes = new ArrayList<>();
+        BlockWrite manufacturerBlock = null;
+        BlockWrite sectorZeroTrailer = null;
+        for (int i = 0; i < mDump.size(); i++) {
+            if (!isCurrentScan(generation)) {
+                return null;
+            }
+            int sector = mDump.keyAt(i);
+            HashMap<Integer, Integer> sectorPermissions = permissions.get(sector);
+            if (sectorPermissions == null) {
+                return retryMessage(R.string.info_fast_clone_trailer_unreadable, sector);
+            }
+            SparseArray<byte[]> blocks = mDump.valueAt(i);
+            byte[][] keys = keyMap.get(sector);
+            for (int j = 0; j < blocks.size(); j++) {
+                int block = blocks.keyAt(j);
+                boolean trailer = block == trailerIndex(sector);
+                boolean manufacturer = sector == 0 && block == 0;
+                byte[] data = manufacturer ? manufacturerData : blocks.valueAt(j);
+                int permission = sectorPermissions.get(block);
+                if (trailer && accessBits(data) == null) {
+                    return retryMessage(R.string.info_fast_clone_invalid_access, sector);
+                }
+                if (blockMatches(reader, sector, block, data, keys)
+                        || isVerifiedReadProtectedBlock(reader, session, sector, block)) {
+                    session.verifiedBlocks.add(blockPosition(sector, block));
+                    continue;
+                }
+
+                int keyIndex = writeKeyIndex(permission, keys);
+                if (keyIndex < 0 || !canWriteBlock(reader, sector, block, data,
+                        permission, keys, keyIndex)) {
+                    return retryMessage(R.string.info_fast_clone_block_unwritable, sector, block);
+                }
+                BlockWrite write = new BlockWrite(sector, block, data, keys[keyIndex], keyIndex == 1);
+                if (manufacturer) {
+                    manufacturerBlock = write;
+                } else if (sector == 0 && trailer) {
+                    sectorZeroTrailer = write;
+                } else {
+                    writes.add(write);
+                }
+            }
+        }
+
+        // A UID change can end the NFC session. Put block 0 last whenever
+        // the new sector-zero access conditions allow it to be written.
+        if (manufacturerBlock != null && sectorZeroTrailer != null) {
+            byte[] data = sectorZeroTrailer.data;
+            byte[][] ac = accessBits(data);
+            boolean readableB = Common.isKeyBReadable(ac[0][3], ac[1][3], ac[2][3]);
+            int permission = Common.getOperationRequirements(ac[0][0], ac[1][0], ac[2][0],
+                    Common.Operation.Write, false, readableB);
+            byte[][] newKeys = trailerKeys(data);
+            int keyIndex = writeKeyIndex(permission, newKeys);
+            if (keyIndex >= 0) {
+                writes.add(sectorZeroTrailer);
+                sectorZeroTrailer = null;
+                manufacturerBlock = new BlockWrite(0, 0, manufacturerBlock.data,
+                        newKeys[keyIndex], keyIndex == 1);
+            }
+        }
+        if (manufacturerBlock != null) {
+            writes.add(manufacturerBlock);
+        }
+        if (sectorZeroTrailer != null) {
+            writes.add(sectorZeroTrailer);
+        }
+
+        runOnUiThread(() -> {
+            if (isCurrentScan(generation)) {
+                mStatus.setText(R.string.dialog_wait_write_tag);
+            }
+        });
+        boolean uidMayHaveChanged = manufacturerData != null
+                && !Arrays.equals(tag.getId(), Arrays.copyOf(manufacturerData, tag.getId().length));
+        for (BlockWrite write : writes) {
+            if (!isCurrentScan(generation)) {
+                return null;
+            }
+            if (write.sector == 0 && write.block == 0) {
+                session.expectedUid = Arrays.copyOf(write.data, tag.getId().length);
+            }
+            if (!writeBlock(reader, write, generation)) {
+                throw new CloneVerificationException(getString(
+                        R.string.info_fast_clone_write_failed, write.sector, write.block));
+            }
+            session.verifiedBlocks.add(blockPosition(write.sector, write.block));
+            if (write.block == trailerIndex(write.sector)) {
+                keyMap.put(write.sector, trailerKeys(write.data));
+            }
+        }
+        if (uidMayHaveChanged) {
+            session.expectedUid = Arrays.copyOf(manufacturerData, tag.getId().length);
+            session.verificationKeys = keyMap;
+        } else {
+            verifyDump(reader, keyMap, session, generation);
+        }
+        return null;
+    }
+
+    private void verifyDump(MCReader reader, SparseArray<byte[][]> keyMap,
+            CloneSession session, int generation) throws IOException {
+        runOnUiThread(() -> {
+            if (isCurrentScan(generation)) {
+                mStatus.setText(R.string.text_fast_clone_verify_tag);
+            }
+        });
+        for (int i = 0; i < mDump.size() && isCurrentScan(generation); i++) {
+            int sector = mDump.keyAt(i);
+            SparseArray<byte[]> blocks = mDump.valueAt(i);
+            for (int j = 0; j < blocks.size() && isCurrentScan(generation); j++) {
+                int block = blocks.keyAt(j);
+                byte[] data = blocks.valueAt(j);
+                if (sector == 0 && block == 0) {
+                    data = prepareManufacturerBlock(data, session.originalUid.length,
+                            session.tagSize);
+                }
+                if (!blockMatches(reader, sector, block, data, keyMap.get(sector))
+                        && !isVerifiedReadProtectedBlock(reader, session, sector, block)) {
+                    throw new CloneVerificationException(getString(
+                            R.string.info_fast_clone_write_failed, sector, block));
+                }
+            }
+        }
+    }
+
+    private boolean isVerifiedReadProtectedBlock(MCReader reader, CloneSession session,
+            int sector, int block) throws TagLostException {
+        int trailer = trailerIndex(sector);
+        byte[] desired = mDump.get(sector).get(trailer);
+        if (block == trailer || (sector == 0 && block == 0) || desired == null
+                || !session.verifiedBlocks.contains(blockPosition(sector, block))) {
+            return false;
+        }
+        byte[][] ac = accessBits(desired);
+        if (ac == null) {
+            return false;
+        }
+        int group = sector < 32 ? block : block / 5;
+        boolean readableB = Common.isKeyBReadable(ac[0][3], ac[1][3], ac[2][3]);
+        int permission = Common.getOperationRequirements(ac[0][group], ac[1][group], ac[2][group],
+                Common.Operation.Read, false, readableB);
+        return permission == 0 && trailerMatches(reader, sector, trailer, desired, true);
+    }
+
+    private static int blockPosition(int sector, int block) {
+        return sector * 16 + block;
+    }
+
+    static byte[] prepareManufacturerBlock(byte[] block, int uidLength, int tagSize) {
+        if (uidLength != 4 && uidLength != 7) {
+            return null;
+        }
+        String hexBlock = Common.bytes2Hex(block);
+        if (!Common.isValidBlock0(hexBlock, uidLength, tagSize, true)) {
+            return null;
+        }
+
+        // Raw dumps do not record UID length. SAK and ATQA are at different
+        // offsets in each layout. Reject blocks that also fit the other layout.
+        int otherUidLength = uidLength == 4 ? 7 : 4;
+        for (int size : new int[]{MifareClassic.SIZE_MINI, MifareClassic.SIZE_1K,
+                MifareClassic.SIZE_2K, MifareClassic.SIZE_4K}) {
+            if (Common.isValidBlock0(hexBlock, otherUidLength, size, true)) {
+                return null;
+            }
+        }
+
+        byte[] data = block.clone();
+        if (uidLength == 4) {
+            data[4] = Common.calcBcc(Arrays.copyOf(data, 4));
+        }
+        return data;
+    }
+
+    private String retryMessage(int message, Object... args) {
+        return getString(R.string.info_fast_clone_retry, getString(message, args));
+    }
+
+    private static int writeKeyIndex(int permission, byte[][] keys) {
+        if ((permission == 1 || permission == 3 || permission == 4) && keys[0] != null) {
+            return 0;
+        }
+        if ((permission == 2 || permission == 3 || permission == 5 || permission == 6)
+                && keys[1] != null) {
+            return 1;
+        }
+        return -1;
+    }
+
+    private boolean canWriteBlock(MCReader reader, int sector, int block, byte[] data,
+            int permission, byte[][] keys, int keyIndex) throws TagLostException {
+        if (permission == 4 || permission == 5) {
+            // Only the keys can change. The access bits and user byte must match.
+            byte[] current = readBlock(reader, sector, block, keys[keyIndex], keyIndex == 1);
+            return current != null && Arrays.equals(
+                    Arrays.copyOfRange(current, 6, 10), Arrays.copyOfRange(data, 6, 10));
+        }
+        if (permission == 6) {
+            // Only the access bits and user byte can change. Confirm both keys.
+            return trailerMatches(reader, sector, block, data, false);
+        }
+        return true;
+    }
+
+    private boolean writeBlock(MCReader reader, BlockWrite write, int generation)
+            throws TagLostException {
+        boolean manufacturer = write.sector == 0 && write.block == 0;
+        boolean trailer = write.block == trailerIndex(write.sector);
+        for (int attempt = 0; attempt < WRITE_ATTEMPTS && isCurrentScan(generation); attempt++) {
+            int result = reader.writeBlock(write.sector, write.block, write.data,
+                    write.key, write.useKeyB);
+            if (manufacturer && result == 0) {
+                // Acknowledgment is the last reliable response when the UID changes.
+                return true;
+            }
+            // Read back even after an I/O error. The tag may have committed the
+            // write before we lost the response, especially for a key change.
+            if (trailer ? trailerMatches(reader, write.sector, write.block, write.data, true)
+                    : Arrays.equals(write.data, readBlock(reader, write.sector, write.block,
+                            write.key, write.useKeyB))) {
+                return true;
+            }
+            if (!reader.isConnected()) {
+                break;
+            }
+        }
+        return false;
+    }
+
+    private boolean blockMatches(MCReader reader, int sector, int block, byte[] desired,
+            byte[][] keys) throws TagLostException {
+        if (block == trailerIndex(sector)) {
+            return trailerMatches(reader, sector, block, desired, true);
+        }
+        return Arrays.equals(desired, readBlock(reader, sector, block, keys[0], false))
+                || (keys[1] != null && Arrays.equals(desired,
+                        readBlock(reader, sector, block, keys[1], true)));
+    }
+
+    private boolean trailerMatches(MCReader reader, int sector, int block, byte[] desired,
+            boolean checkAccess) throws TagLostException {
+        byte[][] keys = trailerKeys(desired);
+        byte[] current = readBlock(reader, sector, block, keys[0], false);
+        if (current == null || (checkAccess && !Arrays.equals(
+                Arrays.copyOfRange(current, 6, 10), Arrays.copyOfRange(desired, 6, 10)))) {
+            return false;
+        }
+        byte[][] ac = accessBits(current);
+        if (ac == null) {
+            return false;
+        }
+        if (Common.isKeyBReadable(ac[0][3], ac[1][3], ac[2][3])) {
+            return Arrays.equals(keys[1], Arrays.copyOfRange(current, 10, 16));
+        }
+        return reader.authenticateSector(sector, keys[1], true);
+    }
+
+    private static byte[][] accessBits(byte[] trailer) {
+        return Common.acBytesToACMatrix(Arrays.copyOfRange(trailer, 6, 9));
+    }
+
+    private static byte[][] trailerKeys(byte[] trailer) {
+        return new byte[][]{Arrays.copyOfRange(trailer, 0, 6),
+                Arrays.copyOfRange(trailer, 10, 16)};
+    }
+
+    private static byte[] readBlock(MCReader reader, int sector, int block, byte[] key,
+            boolean useKeyB) throws TagLostException {
+        try {
+            byte[] data = reader.readBlock(sector, block, key, useKeyB);
+            return data != null && data.length >= 16 ? Arrays.copyOf(data, 16) : null;
+        } catch (TagLostException e) {
+            throw e;
+        } catch (IOException e) {
+            // Authentication or access conditions may prevent reading this block.
+            return null;
+        }
+    }
+
+    private static class BlockWrite {
+        final int sector;
+        final int block;
+        final byte[] data;
+        final byte[] key;
+        final boolean useKeyB;
+
+        BlockWrite(int sector, int block, byte[] data, byte[] key, boolean useKeyB) {
+            this.sector = sector;
+            this.block = block;
+            this.data = data;
+            this.key = key;
+            this.useKeyB = useKeyB;
+        }
+    }
+
+    private static class CloneSession {
+        final byte[] originalUid;
+        final int tagSize;
+        final Set<Integer> verifiedBlocks = new HashSet<>();
+        Set<String> candidateKeys;
+        byte[] expectedUid;
+        SparseArray<byte[][]> verificationKeys;
+        int retries;
+
+        CloneSession(byte[] originalUid, int tagSize) {
+            this.originalUid = originalUid.clone();
+            this.tagSize = tagSize;
+        }
+
+        boolean matches(Tag tag, int size) {
+            byte[] uid = tag.getId();
+            return size == tagSize && (Arrays.equals(uid, originalUid)
+                    || Arrays.equals(uid, expectedUid));
+        }
+    }
+
+    private static class CloneVerificationException extends IOException {
+        CloneVerificationException(String message) {
+            super(message);
+        }
     }
 }
